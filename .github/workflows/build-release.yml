@@ -47,7 +47,7 @@ jobs:
       - name: 打包产物
         run: |
           mkdir -p dist
-          cp target/x86_64-pc-windows-gnu/release/my_app.exe dist/qibox.exe
+          cp target/x86_64-pc-windows-gnu/release/qibox.exe dist/qibox.exe
           cd dist
           zip qibox-windows-x86_64.zip qibox.exe
           cd ..

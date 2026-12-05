@@ -43,7 +43,7 @@ cargo run
 cargo build --release
 ```
 
-产物在 `target/release/my_app.exe`。
+产物在 `target/release/qibox.exe`。
 
 ### 交叉编译（Linux / CI）
 

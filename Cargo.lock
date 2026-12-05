@@ -1079,7 +1079,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "my_app"
+name = "qibox"
 version = "0.1.0"
 dependencies = [
  "eframe",
