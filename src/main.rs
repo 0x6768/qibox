@@ -524,6 +524,7 @@ struct MyApp {
     cols: usize,           // 网格当前列数（每帧回写，供键盘导航）
     scroll_to_selected: bool, // 选区跳转后本帧滚动到选中项，避免每帧强拉回
     font_pending: bool,    // 窗口出现后再延迟加载 CJK 字体（避免拖慢启动）
+    show_about: bool,      // “关于”弹窗开关
 }
 
 impl MyApp {
@@ -578,6 +579,7 @@ impl MyApp {
             cols: 4,
             scroll_to_selected: false,
             font_pending: true,
+            show_about: false,
         }
     }
 
@@ -829,7 +831,7 @@ impl eframe::App for MyApp {
                     egui::TextEdit::singleline(&mut self.search)
                         .id(search_id())
                         .hint_text("搜索应用…  (↑↓ 选择, Enter 启动, F5 刷新)")
-                        .desired_width(ui.available_width() - 170.0),
+                        .desired_width(ui.available_width() - 225.0),
                 );
                 if resp.changed() {
                     // 搜索词变化（包括清空）都会立即重算过滤
@@ -846,6 +848,9 @@ impl eframe::App for MyApp {
                 let list = ui.selectable_label(self.view == ViewMode::List, "☰ 列表");
                 if list.clicked() {
                     self.view = ViewMode::List;
+                }
+                if ui.button("ⓘ 关于").clicked() {
+                    self.show_about = true;
                 }
             });
             ui.separator();
@@ -937,6 +942,42 @@ impl eframe::App for MyApp {
                 });
             if !open || close {
                 self.error = None;
+            }
+        }
+
+        // ---- 关于弹窗 ----
+        if self.show_about {
+            let mut open = true;
+            let mut close = false;
+            egui::Window::new("关于 QiBox")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(6.0);
+                        ui.heading("QiBox");
+                        ui.label(egui::RichText::new(format!("版本 {}", env!("CARGO_PKG_VERSION"))).weak());
+                        ui.add_space(4.0);
+                        ui.label("轻量级 Windows 应用启动器");
+                    });
+                    ui.separator();
+                    ui.label("把常用程序和快捷方式放进 apps 目录，用网格或列表快速查找并一键启动。");
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("开源地址：");
+                        ui.hyperlink("https://github.com/0x6768/qibox");
+                    });
+                    ui.add_space(8.0);
+                    ui.vertical_centered_justified(|ui| {
+                        if ui.button("关闭").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if !open || close {
+                self.show_about = false;
             }
         }
     }
