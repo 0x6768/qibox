@@ -45,22 +45,21 @@ cargo build --release
 
 产物在 `target/release/qibox.exe`。
 
-### 交叉编译（Linux / CI）
+### 本地编译托盘助手（C++）
 
-在 Ubuntu 上交叉编译 Windows 版本：
+`helper/tray_sidecar.cpp` 用 MinGW 编译，需与 `qibox.exe` 放在同一目录：
 
 ```bash
-sudo apt-get install -y mingw-w64
-rustup target add x86_64-pc-windows-gnu
-export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
-cargo build --release --target x86_64-pc-windows-gnu
+g++ -std=c++17 -O2 -mwindows -finput-charset=UTF-8 \
+    helper/tray_sidecar.cpp -o helper/tray_sidecar.exe \
+    -lshell32 -luser32 -ladvapi32
 ```
 
 ## 自动构建与发布
 
 仓库配置了 GitHub Actions（`.github/workflows/build-release.yml`）：
 
-- 在 Ubuntu 上交叉编译 Windows x86_64 版本；
+- 在 Windows 原生环境分别编译 Rust 主程序与 C++ 托盘助手（两个独立 job）；
 - **仅手动触发**：需在 Actions 页面点击 "Run workflow"，push 代码不会触发；
-- 构建完成后上传 artifact，并创建 GitHub Release，包含 `qibox.exe` 与 `qibox-windows-x86_64.zip`；
+- 构建完成后合并打包，并创建 GitHub Release，包含 `qibox.exe`、`tray_sidecar.exe` 与 `qibox-windows-x86_64.zip`；
 - 触发时可选择填写 Release 标签（如 `v0.1.0`），留空则按时间戳自动生成。

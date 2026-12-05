@@ -16,54 +16,83 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-
+  # ---------- Rust 主程序：Windows 原生编译（MSVC） ----------
+  build-qibox:
+    runs-on: windows-latest
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: 安装 Rust 工具链（含 Windows GNU 目标）
+      - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-gnu
-
-      - name: 安装 mingw-w64 交叉编译器
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y mingw-w64
-
-      - name: 配置交叉编译工具
-        run: |
-          echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_AR=x86_64-w64-mingw32-ar" >> "$GITHUB_ENV"
 
       - name: 缓存 Cargo 依赖
         uses: Swatinem/rust-cache@v2
 
       - name: 编译 Release
-        run: cargo build --release --locked --target x86_64-pc-windows-gnu
+        run: cargo build --release --locked
 
-      - name: 打包产物
-        run: |
-          mkdir -p dist
-          cp target/x86_64-pc-windows-gnu/release/qibox.exe dist/qibox.exe
-          cd dist
-          zip qibox-windows-x86_64.zip qibox.exe
-          cd ..
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            echo "TAG=${{ github.event.inputs.tag }}" >> "$GITHUB_ENV"
-          else
-            echo "TAG=qibox-$(date +%Y%m%d-%H%M%S)" >> "$GITHUB_ENV"
-          fi
-
-      - name: 上传构建产物（artifact）
+      - name: 上传 qibox.exe
         uses: actions/upload-artifact@v4
         with:
-          name: qibox-windows-x86_64
-          path: |
-            dist/qibox.exe
-            dist/qibox-windows-x86_64.zip
+          name: qibox-exe
+          path: target/release/qibox.exe
+          if-no-files-found: error
+
+  # ---------- C++ 托盘助手：Windows 上用 MinGW 编译 ----------
+  build-sidecar:
+    runs-on: windows-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 MSYS2 / MinGW-w64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc
+
+      - name: 编译 tray_sidecar.exe
+        shell: msys2 {0}
+        run: |
+          mkdir -p dist
+          g++ -std=c++17 -O2 -mwindows -finput-charset=UTF-8 \
+            helper/tray_sidecar.cpp -o dist/tray_sidecar.exe \
+            -lshell32 -luser32 -ladvapi32
+
+      - name: 上传 tray_sidecar.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidecar-exe
+          path: dist/tray_sidecar.exe
+          if-no-files-found: error
+
+  # ---------- 合并打包并发布 ----------
+  release:
+    needs: [build-qibox, build-sidecar]
+    runs-on: windows-latest
+    steps:
+      - name: 下载两个构建产物
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 计算 Release 标签
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          $tag = $env:INPUT_TAG
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = "qibox-$(Get-Date -Format yyyyMMdd-HHmmss)"
+          }
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: 打包 zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/qibox.exe, dist/tray_sidecar.exe -DestinationPath qibox-windows-x86_64.zip
 
       - name: 创建 Release 并上传
         uses: softprops/action-gh-release@v2
@@ -72,5 +101,6 @@ jobs:
           name: qibox ${{ env.TAG }}
           files: |
             dist/qibox.exe
-            dist/qibox-windows-x86_64.zip
+            dist/tray_sidecar.exe
+            qibox-windows-x86_64.zip
           generate_release_notes: true
