@@ -523,11 +523,13 @@ struct MyApp {
     io_error: Option<String>,
     cols: usize,           // 网格当前列数（每帧回写，供键盘导航）
     scroll_to_selected: bool, // 选区跳转后本帧滚动到选中项，避免每帧强拉回
+    font_pending: bool,    // 窗口出现后再延迟加载 CJK 字体（避免拖慢启动）
 }
 
 impl MyApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        install_cjk_font(&cc.egui_ctx);
+        // 字体不在 new 里加载：CJK 字体文件较大，同步读取会拖慢窗口首次显示。
+        // 改到主窗口出现后的第一帧 update 里再加载。
         let ctx = cc.egui_ctx.clone();
 
         let icon_cache: IconCache = Arc::new(Mutex::new(HashMap::new()));
@@ -575,6 +577,7 @@ impl MyApp {
             io_error: None,
             cols: 4,
             scroll_to_selected: false,
+            font_pending: true,
         }
     }
 
@@ -762,6 +765,12 @@ impl MyApp {
 
 impl eframe::App for MyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 主窗口已经显示，此时才加载 CJK 字体，避免拖慢首次绘制
+        if self.font_pending {
+            self.font_pending = false;
+            install_cjk_font(ctx);
+        }
+
         // 消费来自空态/右键菜单的刷新请求（借用不到 &mut self 的地方用它）
         let rescan_req = ctx.memory(|m| m.data.get_temp::<bool>(rescan_flag()) == Some(true));
         if rescan_req {
@@ -1229,11 +1238,11 @@ fn copy_to_clipboard(ctx: &egui::Context, text: &str) {
 // ---------- 字体 ----------
 
 fn install_cjk_font(ctx: &egui::Context) {
-    // simhei.ttf 体积相对小、加载更快，优先使用
+    // 微软雅黑优先（观感最好），依次回退
     const CANDIDATES: &[&str] = &[
-        "C:\\Windows\\Fonts\\simhei.ttf",
         "C:\\Windows\\Fonts\\msyh.ttc",
         "C:\\Windows\\Fonts\\msyhl.ttc",
+        "C:\\Windows\\Fonts\\simhei.ttf",
         "C:\\Windows\\Fonts\\simsun.ttc",
     ];
     for path in CANDIDATES {
