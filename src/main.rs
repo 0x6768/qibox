@@ -14,10 +14,11 @@
 //   [UX]  网格改用原生 Button，自带 hover / press / focus 反馈
 // ============================================================================
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
@@ -284,11 +285,11 @@ fn resolve_lnk(lnk: &Path) -> Option<PathBuf> {
 
 // ---------- 扫描 ----------
 
-/// 返回 (apps 目录, 扫描结果, 目录是否存在)
-/// 扫描结果：把"目录状态"和"条目"分开表达，避免用裸 bool 猜语义
+/// 后台扫描结果（Send：只含纯数据，不含 TextureHandle / Context）。
+/// 把"目录状态"和"条目"分开表达，避免用裸 bool 猜语义。
 struct ScanResult {
     dir: PathBuf,
-    apps: Vec<AppEntry>,
+    apps: Vec<ScannedApp>,
     /// 目录本次是否由程序新建（首次运行）
     newly_created: bool,
     /// 目录是否可访问（false 时 apps 一定为空，UI 需要报错而不是显示"空文件夹"）
@@ -297,7 +298,25 @@ struct ScanResult {
     io_error: Option<String>,
 }
 
-fn scan_apps(ctx: &egui::Context, cache: &IconCache) -> ScanResult {
+/// 后台扫描出的纯数据条目；图标由 UI 线程后续懒加载填入
+struct ScannedApp {
+    name: String,
+    name_lower: String,
+    path: PathBuf,
+    target: PathBuf,
+    is_lnk: bool,
+}
+
+/// 图标加载任务：UI 线程投递，图标 worker 顺序处理
+struct IconJob {
+    key: String,
+    path: PathBuf,
+}
+
+/// 后台线程：只做目录遍历与 .lnk 解析，不碰 GDI / egui Context
+fn scan_apps_light() -> ScanResult {
+    // .lnk 解析走 COM，子线程必须自行初始化（RAII 自动配对 CoUninitialize）
+    let _com = ComGuard::init();
     let base = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
@@ -367,14 +386,12 @@ fn scan_apps(ctx: &egui::Context, cache: &IconCache) -> ScanResult {
             p.clone()
         };
 
-        let icon = load_cached_icon(ctx, &p, &name, cache);
-        out.push(AppEntry {
+        out.push(ScannedApp {
             name_lower: name.to_lowercase(),
             name,
             path: p,
             target,
             is_lnk,
-            icon,
         });
     }
     out.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
@@ -387,38 +404,33 @@ fn scan_apps(ctx: &egui::Context, cache: &IconCache) -> ScanResult {
     }
 }
 
-fn load_cached_icon(
-    ctx: &egui::Context,
-    path: &Path,
-    name: &str,
-    cache: &IconCache,
-) -> Option<egui::TextureHandle> {
-    let key = path.to_string_lossy().to_string();
-    // 命中缓存：直接拿 RGBA 建纹理（egui 内部同 image 会复用，这里再省一次 GDI 调用）
-    let owned = {
-        let guard = cache.lock().ok()?;
-        guard.get(&key).cloned()
-    };
-    let image = match owned {
-        Some(cached) => cached,
-        None => {
-            let fresh = load_icon_for(path).map(|(w, h, rgba)| {
+/// 图标 worker 的循环体：顺序消费任务，GDI 解析是重活，放进线程。
+/// 每完成一个就写入缓存并 request_repaint 通知 UI 更新。
+fn icon_worker_loop(
+    rx: mpsc::Receiver<IconJob>,
+    ctx: egui::Context,
+    cache: IconCache,
+) {
+    // COM 初始化：SHGetFileInfoW /图标解析需要；多线程各自初始化
+    let _com = ComGuard::init();
+    while let Ok(job) = rx.recv() {
+        // 命中缓存就不重复 GDI 解析
+        let cached = {
+            cache.lock().ok().and_then(|g| g.get(&job.key).cloned())
+        };
+        if cached.is_none() {
+            let fresh = load_icon_for(&job.path).map(|(w, h, rgba)| {
                 Arc::new(egui::ColorImage::from_rgba_unmultiplied(
                     [w as usize, h as usize],
                     &rgba,
                 ))
             });
-            if let Ok(mut guard) = cache.lock() {
-                guard.insert(key, fresh.clone());
+            if let Ok(mut g) = cache.lock() {
+                g.insert(job.key, fresh);
             }
-            fresh
         }
-    }?;
-    Some(ctx.load_texture(
-        format!("icon_{}_{}", name, path.to_string_lossy().len()),
-        (*image).clone(),
-        egui::TextureOptions::LINEAR,
-    ))
+        ctx.request_repaint();
+    }
 }
 
 // ---------- 启动 ----------
@@ -501,6 +513,11 @@ struct MyApp {
     selected: Option<usize>, // 键盘选中的索引（apps 下标）
     error: Option<String>,
     icon_cache: IconCache,
+    icon_tx: mpsc::Sender<IconJob>,
+    requested_icons: HashSet<String>, // 已投递过图标任务的 key，避免重复
+    scan_rx: mpsc::Receiver<ScanResult>,
+    scan_tx: mpsc::Sender<ScanResult>,
+    scanning: bool,        // 首次/重新扫描中 -> 显示加载提示
     accessible: bool,      // apps 目录是否可访问
     newly_created: bool,   // 目录是本次新建的 -> 显示引导
     io_error: Option<String>,
@@ -511,40 +528,163 @@ struct MyApp {
 impl MyApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_cjk_font(&cc.egui_ctx);
+        let ctx = cc.egui_ctx.clone();
+
         let icon_cache: IconCache = Arc::new(Mutex::new(HashMap::new()));
-        let r = scan_apps(&cc.egui_ctx, &icon_cache);
-        let filtered: Vec<usize> = (0..r.apps.len()).collect();
-        let selected = filtered.first().copied();
+
+        // 图标 worker：后台顺序解析图标，每完成一个通知 UI 重绘
+        let (icon_tx, icon_rx) = mpsc::channel::<IconJob>();
+        let icon_ctx = ctx.clone();
+        let icon_cache_worker = icon_cache.clone();
+        std::thread::Builder::new()
+            .name("qibox-icon-worker".into())
+            .spawn(move || icon_worker_loop(icon_rx, icon_ctx, icon_cache_worker))
+            .expect("spawn icon worker failed");
+
+        // 扫描通道：后台扫描完成后把纯数据送回 UI 线程
+        let (scan_tx, scan_rx) = mpsc::channel::<ScanResult>();
+        let scan_ctx = ctx.clone();
+        let scan_tx_bg = scan_tx.clone();
+        std::thread::Builder::new()
+            .name("qibox-scanner".into())
+            .spawn(move || {
+                let r = scan_apps_light();
+                let _ = scan_tx_bg.send(r);
+                scan_ctx.request_repaint();
+            })
+            .expect("spawn scanner failed");
+
+        // new 阶段不扫描：窗口先显示，apps 为空，等后台结果
         Self {
-            apps_dir: r.dir,
-            apps: r.apps,
-            filtered,
+            apps_dir: PathBuf::new(),
+            apps: Vec::new(),
+            filtered: Vec::new(),
             search: String::new(),
             last_query: String::new(),
             view: ViewMode::Grid,
-            selected,
-            error: r.io_error.clone(),
+            selected: None,
+            error: None,
             icon_cache,
-            accessible: r.accessible,
-            newly_created: r.newly_created,
-            io_error: r.io_error,
+            icon_tx,
+            requested_icons: HashSet::new(),
+            scan_rx,
+            scan_tx,
+            scanning: true,
+            accessible: true,
+            newly_created: false,
+            io_error: None,
             cols: 4,
             scroll_to_selected: false,
         }
     }
 
-    fn rescan(&mut self, ctx: &egui::Context) {
-        let r = scan_apps(ctx, &self.icon_cache);
+    /// 发起后台扫描；结果由 update() 的 try_recv 消费
+    fn rescan(&mut self, _ctx: &egui::Context) {
+        if self.scanning {
+            return; // 已有扫描在跑，避免重复线程
+        }
+        self.scanning = true;
+        let ctx = _ctx.clone();
+        let tx = self.scan_tx.clone();
+        std::thread::Builder::new()
+            .name("qibox-scanner".into())
+            .spawn(move || {
+                let r = scan_apps_light();
+                let _ = tx.send(r);
+                ctx.request_repaint();
+            })
+            .expect("spawn scanner failed");
+    }
+
+    /// 应用后台扫描结果（只在 UI 线程调用）
+    fn apply_scan_result(&mut self, r: ScanResult) {
         self.apps_dir = r.dir;
-        self.apps = r.apps;
+        self.apps = r.apps
+            .into_iter()
+            .map(|s| AppEntry {
+                name_lower: s.name_lower,
+                name: s.name,
+                path: s.path,
+                target: s.target,
+                is_lnk: s.is_lnk,
+                icon: None,
+            })
+            .collect();
         self.accessible = r.accessible;
         self.newly_created = r.newly_created;
         self.io_error = r.io_error.clone();
         if let Some(e) = r.io_error {
             self.error = Some(e);
         }
+        self.scanning = false;
+        self.requested_icons.clear(); // 重新扫描后允许对同名路径重新投递图标
         self.refresh_filter(true); // 强制重算过滤
         self.select_first();
+    }
+
+    /// 批量投递图标任务；key 去重由 requested_icons 保证。
+    fn request_icons(&mut self, jobs: Vec<IconJob>) {
+        for job in jobs {
+            if self.requested_icons.contains(&job.key) {
+                continue;
+            }
+            self.requested_icons.insert(job.key.clone());
+            let _ = self.icon_tx.send(job);
+        }
+    }
+
+    /// 为条目构造图标任务（渲染循环里只读调用，稍后统一投递）
+    fn icon_job_for(app: &AppEntry) -> Option<IconJob> {
+        if app.icon.is_some() {
+            return None;
+        }
+        Some(IconJob {
+            key: app.path.to_string_lossy().to_string(),
+            path: app.path.clone(),
+        })
+    }
+
+    /// 每帧消费扫描结果；把已解析好的图标缓存转成纹理填入条目。
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        // 扫描结果（try_recv 非阻塞）
+        while let Ok(r) = self.scan_rx.try_recv() {
+            self.apply_scan_result(r);
+        }
+
+        // 图标：缓存里已解析好的 -> 建纹理。全部加载完后每帧零开销。
+        if !self.apps.iter().any(|a| a.icon.is_none()) {
+            return;
+        }
+        let guard = match self.icon_cache.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        // 收集待建纹理的 key -> image 快照，随后释放锁再去建纹理
+        let mut ready: HashMap<String, Arc<egui::ColorImage>> = HashMap::new();
+        for app in &self.apps {
+            if app.icon.is_some() {
+                continue;
+            }
+            let key = app.path.to_string_lossy().to_string();
+            if let Some(Some(image)) = guard.get(&key) {
+                ready.insert(key, image.clone());
+            }
+        }
+        drop(guard);
+        for app in &mut self.apps {
+            if app.icon.is_some() {
+                continue;
+            }
+            let key = app.path.to_string_lossy().to_string();
+            if let Some(image) = ready.get(&key) {
+                let handle = ctx.load_texture(
+                    format!("icon_{}", key),
+                    (**image).clone(),
+                    egui::TextureOptions::LINEAR,
+                );
+                app.icon = Some(handle);
+            }
+        }
     }
 
     fn refresh_filter(&mut self, force: bool) {
@@ -628,6 +768,9 @@ impl eframe::App for MyApp {
             ctx.memory_mut(|m| m.data.remove::<bool>(rescan_flag()));
             self.rescan(ctx);
         }
+
+        // 非阻塞消费后台结果：扫描数据 + 图标纹理（worker 完成时会 request_repaint）
+        self.poll_background(ctx);
 
         self.refresh_filter(false);
 
@@ -714,6 +857,16 @@ impl eframe::App for MyApp {
                 if ui.button("↻ 重试").clicked() {
                     self.rescan(ctx);
                 }
+                return;
+            }
+
+            if self.scanning {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(60.0);
+                    ui.spinner();
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("正在扫描应用…").weak());
+                });
                 return;
             }
 
@@ -905,6 +1058,8 @@ impl MyApp {
         let mut reveal = None;
 
         let n = self.filtered.len();
+        let mut icon_jobs: Vec<IconJob> = Vec::new();
+        let clip = ui.clip_rect();
         egui::Grid::new("apps_grid")
             .num_columns(cols)
             .spacing([10.0, 10.0])
@@ -953,6 +1108,13 @@ impl MyApp {
                     )
                     .inner;
 
+                // 懒加载：仅对进入可视区域的条目请求图标
+                if resp.rect.intersects(clip) {
+                    if let Some(job) = Self::icon_job_for(app) {
+                        icon_jobs.push(job);
+                    }
+                }
+
                 if resp.clicked() || resp.double_clicked() {
                     activate = Some(idx);
                 }
@@ -971,6 +1133,7 @@ impl MyApp {
             }
             });
 
+        self.request_icons(icon_jobs);
         self.apply_actions(activate, admin, reveal);
     }
 
@@ -980,6 +1143,8 @@ impl MyApp {
         let mut activate = None;
         let mut admin = None;
         let mut reveal = None;
+        let mut icon_jobs: Vec<IconJob> = Vec::new();
+        let clip = ui.clip_rect();
 
         for &idx in &self.filtered {
             let app = &self.apps[idx];
@@ -1024,6 +1189,13 @@ impl MyApp {
                 })
                 .inner;
 
+            // 懒加载：仅对进入可视区域的条目请求图标
+            if resp.rect.intersects(clip) {
+                if let Some(job) = Self::icon_job_for(app) {
+                    icon_jobs.push(job);
+                }
+            }
+
             if resp.clicked() {
                 activate = Some(idx);
             }
@@ -1037,6 +1209,7 @@ impl MyApp {
             }
         }
 
+        self.request_icons(icon_jobs);
         self.apply_actions(activate, admin, reveal);
     }
 }
@@ -1056,10 +1229,11 @@ fn copy_to_clipboard(ctx: &egui::Context, text: &str) {
 // ---------- 字体 ----------
 
 fn install_cjk_font(ctx: &egui::Context) {
+    // simhei.ttf 体积相对小、加载更快，优先使用
     const CANDIDATES: &[&str] = &[
+        "C:\\Windows\\Fonts\\simhei.ttf",
         "C:\\Windows\\Fonts\\msyh.ttc",
         "C:\\Windows\\Fonts\\msyhl.ttc",
-        "C:\\Windows\\Fonts\\simhei.ttf",
         "C:\\Windows\\Fonts\\simsun.ttc",
     ];
     for path in CANDIDATES {
