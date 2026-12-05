@@ -543,14 +543,17 @@ impl MyApp {
         if let Some(e) = r.io_error {
             self.error = Some(e);
         }
-        self.last_query.clear(); // 强制重算过滤
-        self.refresh_filter();
+        self.refresh_filter(true); // 强制重算过滤
         self.select_first();
     }
 
-    fn refresh_filter(&mut self) {
+    fn refresh_filter(&mut self, force: bool) {
         let q = self.search.trim().to_lowercase();
-        if q == self.last_query {
+        // 纯空白视为空：搜索框内容为空时自动清空搜索词
+        if q.is_empty() && !self.search.is_empty() {
+            self.search.clear();
+        }
+        if !force && q == self.last_query {
             return; // [PERF] 搜索词没变就不重算
         }
         self.last_query = q.clone();
@@ -626,7 +629,7 @@ impl eframe::App for MyApp {
             self.rescan(ctx);
         }
 
-        self.refresh_filter();
+        self.refresh_filter(false);
 
         // ---- 全局键盘导航 ----
         // 搜索框聚焦时：↑↓ 移动选区、Enter 启动
@@ -677,8 +680,8 @@ impl eframe::App for MyApp {
                         .desired_width(ui.available_width() - 170.0),
                 );
                 if resp.changed() {
-                    self.last_query.clear(); // 立即重新过滤
-                    self.refresh_filter();
+                    // 搜索词变化（包括清空）都会立即重算过滤
+                    self.refresh_filter(false);
                     self.select_first();
                 }
                 if ui.button("↻ 刷新").clicked() {
@@ -731,8 +734,7 @@ impl eframe::App for MyApp {
                     ));
                     if ui.small_button("清除搜索").clicked() {
                         self.search.clear();
-                        self.last_query.clear();
-                        self.refresh_filter();
+                        self.refresh_filter(false);
                         self.select_first();
                     }
                 }
